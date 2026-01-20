@@ -1,0 +1,131 @@
+///--> NO CLOCK SAMPLE VERSION
+
+interface pm_if (
+  input  logic reset_n,
+  input  logic reg_sleep_bias_ctrl,
+  input  logic reg_sleep_bias,
+  input  logic flashdone,
+  input  logic analog_en
+);
+
+  // Helper: sample on all relevant activity so "eventually" can progress.
+  // If you omit reg_sleep_bias edges, "eventually" might never re-sample to see it change.
+  `define PM_EVT (posedge flashdone or posedge analog_en or \
+                  reg_sleep_bias_ctrl or reg_sleep_bias or \
+                  negedge reset_n)
+
+  // 1) When reg_sleep_bias_ctrl goes low, reg_sleep_bias shall eventually become 0
+  //
+  // Using $fell(ctrl) as the trigger avoids forcing it to be 0 in the same delta.
+  property p_bias_eventually_low_after_ctrl_low;
+    @(`PM_EVT) disable iff (!reset_n)
+      $fell(reg_sleep_bias_ctrl) |=> ##[0:$] (reg_sleep_bias == 1'b0);
+  endproperty
+
+  a_bias_eventually_low_after_ctrl_low: assert property (p_bias_eventually_low_after_ctrl_low)
+    else $error("reg_sleep_bias did not eventually go low after reg_sleep_bias_ctrl fell");
+
+
+  // Optional: stronger form (still not same-delta) —
+  // Once ctrl is low, bias must *stay* low (sampled on PM_EVT)
+  property p_bias_stays_low_while_ctrl_low;
+    @(`PM_EVT) disable iff (!reset_n)
+      (!reg_sleep_bias_ctrl) |-> (reg_sleep_bias == 1'b0);
+  endproperty
+
+  a_bias_stays_low_while_ctrl_low: assert property (p_bias_stays_low_while_ctrl_low)
+    else $error("reg_sleep_bias must be 0 whenever reg_sleep_bias_ctrl is 0");
+
+
+  // 2) When flashdone rises, reg_sleep_bias shall eventually become 1
+  //    and remain 1 until analog_en rises
+  //
+  // This is in two parts:
+  //   (a) liveness: eventually reach 1 after flashdone
+  //   (b) safety: once it is 1, keep it 1 until analog_en rises
+  //
+  // If ctrl must be enabled for this behavior, keep the "&& reg_sleep_bias_ctrl".
+  // If not, remove it.
+  property p_bias_eventually_high_after_flashdone;
+    @(`PM_EVT) disable iff (!reset_n)
+      ($rose(flashdone) && reg_sleep_bias_ctrl) |=> ##[0:$] (reg_sleep_bias == 1'b1);
+  endproperty
+
+  a_bias_eventually_high_after_flashdone: assert property (p_bias_eventually_high_after_flashdone)
+    else $error("reg_sleep_bias did not eventually go high after flashdone rose");
+
+
+  // Once reg_sleep_bias is observed high after flashdone, it must stay high until analog_en rises.
+  // Triggering on the first observed high avoids “same-delta as flashdone”.
+  property p_bias_stays_high_until_analog_en_after_flashdone;
+    @(`PM_EVT) disable iff (!reset_n)
+      ($rose(flashdone) && reg_sleep_bias_ctrl)
+        |=> ##[0:$] ( (reg_sleep_bias == 1'b1)
+                      ##0 ( (reg_sleep_bias == 1'b1) until $rose(analog_en) ) );
+  endproperty
+
+  a_bias_stays_high_until_analog_en_after_flashdone: assert property (p_bias_stays_high_until_analog_en_after_flashdone)
+    else $error("reg_sleep_bias did not remain high until analog_en rose after flashdone");
+
+
+  // 3) When analog_en rises, reg_sleep_bias shall eventually become 0
+  property p_bias_eventually_low_after_analog_en_rise;
+    @(`PM_EVT) disable iff (!reset_n)
+      $rose(analog_en) |=> ##[0:$] (reg_sleep_bias == 1'b0);
+  endproperty
+
+  a_bias_eventually_low_after_analog_en_rise: assert property (p_bias_eventually_low_after_analog_en_rise)
+    else $error("reg_sleep_bias did not eventually go low after analog_en rose");
+
+  `undef PM_EVT
+
+endinterface
+
+
+
+
+///--> CLOCK SAMPLED VERSION
+
+// 1) reg_sleep_bias shall be 0 when reg_sleep_bias_ctrl is 0
+property p_bias_forced_low_when_ctrl_low;
+  @(posedge clk) disable iff (!reset_n)
+    (!reg_sleep_bias_ctrl) |-> (reg_sleep_bias == 1'b0);
+endproperty
+
+assert property (p_bias_forced_low_when_ctrl_low)
+  else $error("reg_sleep_bias must be 0 whenever reg_sleep_bias_ctrl is 0");
+
+
+// 2) reg_sleep_bias shall become 1 when flashdone rises
+//    and remain 1 until analog_en rises
+//
+// This checks that starting *next cycle* after flashdone rises, reg_sleep_bias stays 1
+// up to (but not including) the cycle where analog_en rises.
+property p_bias_high_from_flashdone_until_analog_en;
+  @(posedge clk) disable iff (!reset_n)
+    ($rose(flashdone) && reg_sleep_bias_ctrl) |=> (reg_sleep_bias == 1'b1) until $rose(analog_en);
+endproperty
+
+assert property (p_bias_high_from_flashdone_until_analog_en)
+  else $error("reg_sleep_bias must go/stay high after flashdone rise until analog_en rises");
+
+
+// 3) analog_en rising sends reg_sleep_bias to 0
+// Choose SAME-CYCLE or NEXT-CYCLE behavior depending on your spec.
+
+// (A) SAME CYCLE: on the cycle analog_en rises, reg_sleep_bias is 0
+property p_bias_low_on_analog_en_rise_same_cycle;
+  @(posedge clk) disable iff (!reset_n)
+    $rose(analog_en) |-> (reg_sleep_bias == 1'b0);
+endproperty
+
+assert property (p_bias_low_on_analog_en_rise_same_cycle)
+  else $error("reg_sleep_bias must be 0 on the cycle analog_en rises");
+
+// (B) NEXT CYCLE (alternative): uncomment if it should go low one cycle later
+// property p_bias_low_on_analog_en_rise_next_cycle;
+//   @(posedge clk) disable iff (!reset_n)
+//     $rose(analog_en) |=> (reg_sleep_bias == 1'b0);
+// endproperty
+//
+// assert property (p_bias_low_on_analog_en_rise_next_cycle);
